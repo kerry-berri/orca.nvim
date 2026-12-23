@@ -4,6 +4,8 @@ Ask your [Orca](https://github.com/stablyai/orca) agents about code without
 leaving Neovim. Select some lines, type a question, and the file path, line
 numbers, and excerpt go to an agent running in the same Orca workspace.
 
+![Selecting a Rust function in Neovim, typing a question in the box under it, and the message the agent receives](assets/demo.gif)
+
 ## Requirements
 
 - Neovim 0.10+
