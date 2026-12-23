@@ -18,6 +18,10 @@ local function notify(message, level)
   vim.notify(message, level or vim.log.levels.INFO, { title = "orca.nvim" })
 end
 
+local function range_title(start_line, end_line)
+  return start_line == end_line and ("Line " .. start_line) or ("Lines " .. start_line .. "-" .. end_line)
+end
+
 local function format_payload(filepath, worktree_path, start_line, end_line, lines, question)
   local path = vim.fn.fnamemodify(filepath, ":.")
   if worktree_path and worktree_path ~= "" then
@@ -25,8 +29,7 @@ local function format_payload(filepath, worktree_path, start_line, end_line, lin
     path = vim.startswith(filepath, prefix) and filepath:sub(#prefix + 1) or filepath
   end
 
-  local range = start_line == end_line and ("Line " .. start_line) or ("Lines " .. start_line .. "-" .. end_line)
-  local out = { "File: " .. path, range, "Excerpt:" }
+  local out = { "File: " .. path, range_title(start_line, end_line), "Excerpt:" }
   for _, line in ipairs(lines) do
     table.insert(out, "> " .. line)
   end
@@ -103,8 +106,104 @@ local function send_to_target(bin, cwd, target, payload, question)
   end))
 end
 
+local ns = vim.api.nvim_create_namespace("orca.nvim")
+local INPUT_HEIGHT = 3
+
+--- Open an input box in the gap it makes under `end_line`. Calls `on_submit` with the text, or never when cancelled.
+local function ask_inline(start_line, end_line, on_submit)
+  local source_win = vim.api.nvim_get_current_win()
+  local source_buf = vim.api.nvim_get_current_buf()
+  local view = vim.fn.winsaveview()
+  local box_height = INPUT_HEIGHT + 2
+
+  vim.api.nvim_win_set_cursor(source_win, { end_line, 0 })
+  local rows = vim.api.nvim_win_text_height(source_win, { start_row = end_line - 1, end_row = end_line - 1 }).all
+  local overflow = vim.fn.winline() + rows - 1 + box_height - vim.api.nvim_win_get_height(source_win)
+
+  local marks = {}
+  for line = start_line, end_line do
+    table.insert(marks, vim.api.nvim_buf_set_extmark(source_buf, ns, line - 1, 0, { line_hl_group = "Visual" }))
+  end
+  local gap = {}
+  for _ = 1, box_height do
+    table.insert(gap, { { "" } })
+  end
+  table.insert(marks, vim.api.nvim_buf_set_extmark(source_buf, ns, end_line - 1, 0, { virt_lines = gap }))
+  if overflow > 0 then
+    vim.cmd("normal! " .. overflow .. vim.keycode("<C-e>"))
+  end
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  local text_width = vim.api.nvim_win_get_width(source_win) - vim.fn.getwininfo(source_win)[1].textoff
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = "win",
+    win = source_win,
+    bufpos = { end_line - 1, 0 },
+    row = rows,
+    col = 0,
+    width = math.max(20, math.min(72, text_width - 2)),
+    height = INPUT_HEIGHT,
+    style = "minimal",
+    border = "rounded",
+    title = " " .. range_title(start_line, end_line) .. " ",
+    footer = " Enter: send   Esc Esc: cancel ",
+    footer_pos = "right",
+  })
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+
+  local function text()
+    return vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+  end
+
+  local function show_placeholder()
+    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    if vim.api.nvim_buf_line_count(buf) == 1 and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "" then
+      vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, {
+        virt_text = { { "Ask about this code (empty sends just the code)", "Comment" } },
+        virt_text_pos = "overlay",
+      })
+    end
+  end
+
+  local closed = false
+  local function close()
+    if closed then
+      return
+    end
+    closed = true
+    vim.cmd("stopinsert")
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+    if vim.api.nvim_buf_is_valid(source_buf) then
+      for _, mark in ipairs(marks) do
+        vim.api.nvim_buf_del_extmark(source_buf, ns, mark)
+      end
+    end
+    if vim.api.nvim_win_is_valid(source_win) and vim.api.nvim_win_get_buf(source_win) == source_buf then
+      vim.api.nvim_win_call(source_win, function()
+        vim.fn.winrestview(view)
+      end)
+    end
+  end
+
+  vim.keymap.set({ "i", "n" }, "<CR>", function()
+    local question = text()
+    close()
+    on_submit(question)
+  end, { buffer = buf, desc = "Send to the Orca agent" })
+  vim.keymap.set("n", "<Esc>", close, { buffer = buf, desc = "Cancel" })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = show_placeholder })
+  vim.api.nvim_create_autocmd("WinLeave", { buffer = buf, callback = vim.schedule_wrap(close) })
+
+  show_placeholder()
+  vim.cmd("startinsert")
+end
+
 --- Send lines of the current buffer to an agent in the file's Orca workspace.
---- Prompts for a question when `question` is nil.
+--- Opens an input box under the lines when `question` is nil.
 function M.ask(start_line, end_line, question)
   local bin = orca_bin()
   if not bin then
@@ -120,9 +219,6 @@ function M.ask(start_line, end_line, question)
   local cwd = vim.fn.fnamemodify(filepath, ":h")
 
   local function send(input)
-    if input == nil then
-      return
-    end
     local text = vim.trim(input)
     list_targets(bin, cwd, function(targets)
       local function dispatch(target)
@@ -149,7 +245,7 @@ function M.ask(start_line, end_line, question)
   if question then
     send(question)
   else
-    vim.ui.input({ prompt = "Ask Orca agent (empty = snippet only): " }, send)
+    ask_inline(start_line, end_line, send)
   end
 end
 

@@ -24,6 +24,9 @@ numbers, and excerpt go to an agent running in the same Orca workspace.
 | `:OrcaAsk [question]`         | send the current line, with no prompt        |
 | `:'<,'>OrcaAsk [question]`    | send a range, with no prompt                 |
 
+`<leader>oa` opens a small input box right under the selected lines. Press Enter
+to send, `<C-j>` for a new line, or Esc twice to cancel.
+
 The agent gets a message like this:
 
 ```
